@@ -14,35 +14,34 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/errno.h>
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <unistd.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 #include "esp_timer.h"
+#include "esp_check.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
 #include "example_video_common.h"
+#include "imx662.h"
+#include "video_writer.h"
 
-#if CONFIG_EXAMPLE_FORMAT_MJPEG
-#define ENCODE_DEV_PATH        ESP_VIDEO_JPEG_DEVICE_NAME
-#define ENCODE_OUTPUT_FORMAT   V4L2_PIX_FMT_JPEG
-#define EXAMPLE_FILE_EXTENSION "jpg"
-#elif CONFIG_EXAMPLE_FORMAT_H264
 #if CONFIG_EXAMPLE_H264_MAX_QP <= CONFIG_EXAMPLE_H264_MIN_QP
 #error "CONFIG_EXAMPLE_H264_MAX_QP should larger than CONFIG_EXAMPLE_H264_MIN_QP"
 #endif
 
-#define ENCODE_DEV_PATH        ESP_VIDEO_H264_DEVICE_NAME
-#define ENCODE_OUTPUT_FORMAT   V4L2_PIX_FMT_H264
-#define EXAMPLE_FILE_EXTENSION "bin"
-#endif
-
 #define VIDEO_BUFFER_COUNT         2
+/* One picture is being taken, one encoded, and one is spare for when the encoder is late. */
+#define RECORDING_BUFFER_COUNT     3
+#define MAX_VIDEO_BUFFER_COUNT     3
 #define VIDEO_ENCODER_BUFFER_COUNT 1
 #define SKIP_STARTUP_FRAME_COUNT   2
 #define EXAMPLE_MAX_CHAR_SIZE      64
@@ -57,6 +56,45 @@
 /* Stop (or refuse to start) recording once free space on the card drops below this. */
 #define MIN_FREE_SPACE_BYTES           (10ULL * 1024 * 1024)
 #define FREE_SPACE_CHECK_FRAME_INTERVAL 30
+
+/* How often to look for an SD card while none is mounted. */
+#define SD_CARD_RETRY_MS               2000
+
+/* OV5647 on-chip auto exposure (AE). The driver's 800x1280 mode caps the gain at about 2x and the
+ * exposure at a fraction of the frame, which leaves indoor pictures almost black. */
+#define OV5647_I2C_ADDR          0x36
+#define OV5647_I2C_FREQ_HZ       100000
+#define OV5647_CHIP_ID           0x5647
+#define GAIN_1X                  0x10
+#define OV5647_AE_MAX_GAIN       0xf8    /* 15.5x */
+/* Average brightness of a well exposed picture, on a linear scale of 0-255 */
+#define AE_TARGET_LUMA           0x50
+/* A still picture needs no frame rate, so trade noisy gain for up to 30 frame times (1 s) of exposure. */
+#define STILL_FRAME_STRETCH      30
+#define STILL_SKIP_FRAME_COUNT   3
+/* Average brightness in which the exposure is left alone during a series of pictures. */
+#define SERIES_LUMA_MIN          0x3c
+#define SERIES_LUMA_MAX          0x64
+
+/* The IMX662 has no AE, so the program meters: how many corrections at most, and which brightness is close enough. */
+#define IMX662_AE_MAX_STEPS      10
+#define IMX662_AE_LUMA_MIN       0x48
+#define IMX662_AE_LUMA_MAX       0x58
+
+/* While recording, the exposure is corrected once the picture is this much too bright or dark (ratio), until it is this
+ * close. Each frame only corrects a part of the error, because a new setting shows a few frames later. */
+#define VIDEO_AE_START_RATIO     1.12f
+#define VIDEO_AE_STOP_RATIO      1.03f
+#define VIDEO_AE_SPEED           0.10f
+
+/* The gamma_param of the tuning files */
+#define PICTURE_GAMMA            0.72f
+
+/* Metering is done when this many frames in a row have a similar exposure, or after the maximum. */
+#define AE_STABLE_FRAME_COUNT    5
+#define AE_MAX_FRAME_COUNT       60
+/* White balance needs time to settle too; meter at least this long. */
+#define AWB_MIN_FRAME_COUNT      30
 
 /* ES8311 audio codec (Waveshare P4-Pico speaker), sharing the camera's I2C bus (SCL=8, SDA=7). */
 #define AUDIO_I2S_PORT       I2S_NUM_0
@@ -89,7 +127,10 @@ typedef struct sd_card_fb {
 typedef struct image_sd_card {
     int cap_fd;
     uint32_t format;
-    uint8_t *cap_buffer[VIDEO_BUFFER_COUNT];
+    bool capturing;
+    uint32_t cap_width, cap_height, cap_format;
+    uint32_t cap_buffer_count;
+    uint8_t *cap_buffer[MAX_VIDEO_BUFFER_COUNT];
 
     int m2m_fd;
     uint8_t *m2m_cap_buffer;
@@ -102,6 +143,15 @@ typedef struct image_sd_card {
 
 static const char *TAG = "example";
 static esp_codec_dev_handle_t s_codec_dev;
+static i2c_master_dev_handle_t s_ov5647_dev;
+static uint16_t s_ov5647_frame_lines;
+/* Settings of the IMX662 and the brightness of the last frame taken with it */
+static uint32_t s_imx662_exposure = IMX662_FRAME_LINES / 2;
+static uint32_t s_imx662_gain = GAIN_1X;
+static uint32_t s_imx662_luma;
+static uint32_t s_frame_rate = 30;
+/* Set by a press, so that a short one is not missed while a picture is being taken or saved. */
+static volatile bool s_button_pressed;
 
 static void print_video_device_info(const struct v4l2_capability *capability)
 {
@@ -158,6 +208,14 @@ static esp_err_t init_capture_video(image_sd_card_t *sd)
     ESP_ERROR_CHECK(ioctl(fd, VIDIOC_QUERYCAP, &capability));
     print_video_device_info(&capability);
 
+    struct v4l2_streamparm parm = {
+        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+    };
+    if (ioctl(fd, VIDIOC_G_PARM, &parm) == 0 && parm.parm.capture.timeperframe.numerator > 0 &&
+            parm.parm.capture.timeperframe.denominator > 0) {
+        s_frame_rate = parm.parm.capture.timeperframe.denominator / parm.parm.capture.timeperframe.numerator;
+    }
+
     sd->cap_fd = fd;
 
     return 0;
@@ -181,10 +239,17 @@ static esp_err_t set_codec_control(int fd, uint32_t ctrl_class, uint32_t id, int
     return ESP_OK;
 }
 
+/* The camera decides what the program does: the IMX662 records video, any other camera takes pictures. */
+static bool camera_records_video(void)
+{
+    return imx662_is_present();
+}
+
 static esp_err_t init_codec_video(image_sd_card_t *sd)
 {
     int fd;
-    const char *devpath = ENCODE_DEV_PATH;
+    const bool video = camera_records_video();
+    const char *devpath = video ? ESP_VIDEO_H264_DEVICE_NAME : ESP_VIDEO_JPEG_DEVICE_NAME;
     struct v4l2_capability capability;
 
     fd = open(devpath, O_RDONLY);
@@ -193,19 +258,25 @@ static esp_err_t init_codec_video(image_sd_card_t *sd)
     ESP_ERROR_CHECK(ioctl(fd, VIDIOC_QUERYCAP, &capability));
     print_video_device_info(&capability);
 
-#if CONFIG_EXAMPLE_FORMAT_MJPEG
-    set_codec_control(fd, V4L2_CID_JPEG_CLASS, V4L2_CID_JPEG_COMPRESSION_QUALITY, CONFIG_EXAMPLE_JPEG_COMPRESSION_QUALITY);
-#elif CONFIG_EXAMPLE_FORMAT_H264
-    set_codec_control(fd, V4L2_CID_CODEC_CLASS, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, CONFIG_EXAMPLE_H264_I_PERIOD);
-    set_codec_control(fd, V4L2_CID_CODEC_CLASS, V4L2_CID_MPEG_VIDEO_BITRATE, CONFIG_EXAMPLE_H264_BITRATE);
-    set_codec_control(fd, V4L2_CID_CODEC_CLASS, V4L2_CID_MPEG_VIDEO_H264_MIN_QP, CONFIG_EXAMPLE_H264_MIN_QP);
-    set_codec_control(fd, V4L2_CID_CODEC_CLASS, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, CONFIG_EXAMPLE_H264_MAX_QP);
-#endif
+    if (video) {
+        /* The encoder takes the key frame period for the frame rate too; the bitrate is only right if they match. */
+        set_codec_control(fd, V4L2_CID_CODEC_CLASS, V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, s_frame_rate);
+        set_codec_control(fd, V4L2_CID_CODEC_CLASS, V4L2_CID_MPEG_VIDEO_BITRATE, CONFIG_EXAMPLE_H264_BITRATE);
+        set_codec_control(fd, V4L2_CID_CODEC_CLASS, V4L2_CID_MPEG_VIDEO_H264_MIN_QP, CONFIG_EXAMPLE_H264_MIN_QP);
+        set_codec_control(fd, V4L2_CID_CODEC_CLASS, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, CONFIG_EXAMPLE_H264_MAX_QP);
+    } else {
+        set_codec_control(fd, V4L2_CID_JPEG_CLASS, V4L2_CID_JPEG_COMPRESSION_QUALITY, CONFIG_EXAMPLE_JPEG_COMPRESSION_QUALITY);
+    }
 
-    sd->format = ENCODE_OUTPUT_FORMAT;
+    sd->format = video ? V4L2_PIX_FMT_H264 : V4L2_PIX_FMT_JPEG;
     sd->m2m_fd = fd;
 
     return 0;
+}
+
+static void boot_button_isr(void *arg)
+{
+    s_button_pressed = true;
 }
 
 static void init_boot_button(void)
@@ -215,14 +286,27 @@ static void init_boot_button(void)
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
+        .intr_type = GPIO_INTR_NEGEDGE,
     };
     ESP_ERROR_CHECK(gpio_config(&io_conf));
+    ESP_ERROR_CHECK(gpio_install_isr_service(0));
+    ESP_ERROR_CHECK(gpio_isr_handler_add(BOOT_BUTTON_GPIO, boot_button_isr, NULL));
 }
 
 static inline bool is_button_pressed(void)
 {
     return gpio_get_level(BOOT_BUTTON_GPIO) == 0;
+}
+
+/* Waits until a press is over, so that it doesn't count twice. */
+static void wait_for_button_release(void)
+{
+    vTaskDelay(pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS));
+    while (is_button_pressed()) {
+        vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
+    }
+    vTaskDelay(pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS));
+    s_button_pressed = false;
 }
 
 /* Blocks until the button has been pressed and released, with simple debounce. */
@@ -231,16 +315,11 @@ static void wait_for_button_toggle(void)
     while (!is_button_pressed()) {
         vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
     }
-    vTaskDelay(pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS));
-
-    while (is_button_pressed()) {
-        vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
-    }
-    vTaskDelay(pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS));
+    wait_for_button_release();
 }
 
-/* Scans existing "<prefix><N>.<ext>" files to resume numbering after a reboot instead of colliding/overwriting. */
-static uint32_t find_next_file_index(const char *dir_path, const char *prefix, const char *ext)
+/* Scans existing "<prefix><N><suffix>" files or folders to resume numbering after a reboot instead of colliding/overwriting. */
+static uint32_t find_next_file_index(const char *dir_path, const char *prefix, const char *suffix)
 {
     DIR *dir = opendir(dir_path);
     if (dir == NULL) {
@@ -248,8 +327,6 @@ static uint32_t find_next_file_index(const char *dir_path, const char *prefix, c
     }
 
     size_t prefix_len = strlen(prefix);
-    char suffix[16];
-    snprintf(suffix, sizeof(suffix), ".%s", ext);
     size_t suffix_len = strlen(suffix);
 
     uint32_t max_index = 0;
@@ -425,19 +502,264 @@ static void play_recording_stopped_beep(void)
 
 static esp_err_t example_write_file(FILE *f, const uint8_t *data, size_t len)
 {
-    size_t written;
-
-    do {
-        written = fwrite(data, 1, len, f);
-        len -= written;
-        data += written;
-    } while ( written && len );
-    fflush(f);
+    if (fwrite(data, 1, len, f) != len || fflush(f) != 0) {
+        ESP_LOGE(TAG, "Failed to write to SD card: %s", strerror(errno));
+        return ESP_FAIL;
+    }
 
     return ESP_OK;
 }
 
-static esp_err_t example_video_start(image_sd_card_t *sd)
+static esp_err_t ov5647_read16(uint16_t reg, uint16_t *value)
+{
+    const uint8_t addr[2] = {reg >> 8, reg & 0xff};
+    uint8_t data[2];
+
+    esp_err_t err = i2c_master_transmit_receive(s_ov5647_dev, addr, sizeof(addr), data, sizeof(data), 100);
+    if (err == ESP_OK) {
+        *value = (data[0] << 8) | data[1];
+    }
+    return err;
+}
+
+static esp_err_t ov5647_write(uint16_t reg, uint8_t value)
+{
+    const uint8_t data[3] = {reg >> 8, reg & 0xff, value};
+
+    return i2c_master_transmit(s_ov5647_dev, data, sizeof(data), 100);
+}
+
+static esp_err_t ov5647_write16(uint16_t reg, uint16_t value)
+{
+    const uint8_t data[4] = {reg >> 8, reg & 0xff, value >> 8, value & 0xff};
+
+    return i2c_master_transmit(s_ov5647_dev, data, sizeof(data), 100);
+}
+
+/* Back to auto exposure at the normal frame rate; the longer manual exposures of pictures change both. */
+static esp_err_t ov5647_start_auto_exposure(void)
+{
+    uint16_t value;
+
+    if (s_ov5647_dev == NULL) {
+        const i2c_device_config_t dev_cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = OV5647_I2C_ADDR,
+            .scl_speed_hz = OV5647_I2C_FREQ_HZ,
+        };
+        ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(example_video_get_i2c_bus_handle(), &dev_cfg, &s_ov5647_dev),
+                            TAG, "failed to add OV5647 I2C device");
+    }
+
+    ESP_RETURN_ON_ERROR(ov5647_read16(0x300a, &value), TAG, "failed to read sensor ID");
+    ESP_RETURN_ON_FALSE(value == OV5647_CHIP_ID, ESP_ERR_NOT_SUPPORTED, TAG, "sensor is not an OV5647");
+
+    if (s_ov5647_frame_lines == 0) {
+        ESP_RETURN_ON_ERROR(ov5647_read16(0x380e, &s_ov5647_frame_lines), TAG, "failed to read frame length");
+        ESP_RETURN_ON_FALSE(s_ov5647_frame_lines > 4, ESP_ERR_INVALID_RESPONSE, TAG, "invalid frame length");
+    }
+    ESP_RETURN_ON_ERROR(ov5647_write16(0x380e, s_ov5647_frame_lines), TAG, "failed to set frame length");
+    ESP_RETURN_ON_ERROR(ov5647_write16(0x3a02, s_ov5647_frame_lines - 4), TAG, "failed to set 60 Hz exposure limit");
+    ESP_RETURN_ON_ERROR(ov5647_write16(0x3a14, s_ov5647_frame_lines - 4), TAG, "failed to set 50 Hz exposure limit");
+    ESP_RETURN_ON_ERROR(ov5647_write16(0x3a18, OV5647_AE_MAX_GAIN), TAG, "failed to set gain limit");
+    return ov5647_write(0x3503, 0x00);
+}
+
+/* What the AE is using now: exposure in lines, gain in 1/16 steps and the average picture brightness. */
+static esp_err_t ov5647_get_exposure(uint32_t *exposure, uint32_t *gain, uint32_t *luma)
+{
+    uint16_t high, low, gain_reg, luma_reg;
+
+    ESP_RETURN_ON_ERROR(ov5647_read16(0x3500, &high), TAG, "failed to read exposure");
+    ESP_RETURN_ON_ERROR(ov5647_read16(0x3501, &low), TAG, "failed to read exposure");
+    ESP_RETURN_ON_ERROR(ov5647_read16(0x350a, &gain_reg), TAG, "failed to read gain");
+    ESP_RETURN_ON_ERROR(ov5647_read16(0x5693, &luma_reg), TAG, "failed to read brightness");
+    /* 0x3500[3:0], 0x3501, 0x3502[7:4]; the low 4 bits of 0x3502 are fractions of a line. */
+    *exposure = (((uint32_t)(high >> 8) & 0x0f) << 12) | (low >> 4);
+    *gain = gain_reg & 0x3ff;
+    *luma = luma_reg >> 8;
+    return ESP_OK;
+}
+
+static uint32_t sensor_frame_lines(void)
+{
+    return imx662_is_present() ? IMX662_FRAME_LINES : s_ov5647_frame_lines;
+}
+
+static uint32_t sensor_max_gain(void)
+{
+    return imx662_is_present() ? IMX662_MAX_GAIN : OV5647_AE_MAX_GAIN;
+}
+
+/* Sets total = exposure lines * gain with the longest exposure and the lowest gain that fit in max_stretch frame times. */
+static esp_err_t sensor_set_exposure(uint32_t total, uint32_t max_stretch)
+{
+    const uint32_t frame_lines = sensor_frame_lines();
+    const uint32_t max_exposure = frame_lines * max_stretch - 8;
+    /* 10 ms: one period of 50 Hz mains light */
+    const uint32_t flicker_lines = frame_lines * s_frame_rate / 100;
+    uint32_t exposure, gain;
+
+    exposure = MIN(total / GAIN_1X, max_exposure);
+    if (exposure > flicker_lines) {
+        /* A whole number of periods, also if the last one lacks the few lines that a frame can't expose. */
+        exposure = MIN((exposure + 8) / flicker_lines * flicker_lines, max_exposure);
+    }
+    exposure = MAX(exposure, 1);
+    gain = MIN(MAX(total / exposure, GAIN_1X), sensor_max_gain());
+
+    if (max_stretch > 1) {
+        ESP_LOGI(TAG, "exposure: %" PRIu32 " ms, gain: %" PRIu32 "/16", exposure * 10 / flicker_lines, gain);
+    }
+
+    if (imx662_is_present()) {
+        s_imx662_exposure = exposure;
+        s_imx662_gain = gain;
+        return imx662_set_exposure(exposure, gain);
+    }
+
+    /* Don't make the frames longer than the exposure needs. */
+    const uint32_t frame_stretch = (exposure + 4 + frame_lines - 1) / frame_lines;
+
+    ESP_RETURN_ON_ERROR(ov5647_write(0x3503, 0x03), TAG, "failed to select manual exposure");
+    ESP_RETURN_ON_ERROR(ov5647_write16(0x380e, frame_lines * frame_stretch), TAG, "failed to set frame length");
+    ESP_RETURN_ON_ERROR(ov5647_write(0x3500, exposure >> 12), TAG, "failed to set exposure");
+    ESP_RETURN_ON_ERROR(ov5647_write16(0x3501, (exposure << 4) & 0xffff), TAG, "failed to set exposure");
+    return ov5647_write16(0x350a, gain);
+}
+
+/* Back to the normal frame rate, with auto exposure if the sensor has it. */
+static esp_err_t sensor_start_metering(void)
+{
+    if (!imx662_is_present()) {
+        return ov5647_start_auto_exposure();
+    }
+    return sensor_set_exposure(s_imx662_exposure * s_imx662_gain, 1);
+}
+
+/* Measures the brightness of a frame for a sensor that doesn't do that itself. */
+static void example_measure_frame(const image_sd_card_t *sd, uint32_t index)
+{
+    static uint8_t linear[256];
+    uint32_t sum = 0, count = 0;
+
+    if (!imx662_is_present() || sd->cap_format != V4L2_PIX_FMT_YUV420) {
+        return;
+    }
+    if (linear[255] == 0) {
+        for (int i = 0; i < 256; i++) {
+            /* Video has black at 16 and white at 235. */
+            const float value = MIN(MAX((i - 16) / 219.0f, 0), 1);
+            linear[i] = lroundf(255.0f * powf(value, 1 / PICTURE_GAMMA));
+        }
+    }
+    for (uint32_t y = 16; y < sd->cap_height; y += 32) {
+        /* Two pixels take three bytes: a color value, then the brightness of both. */
+        const uint8_t *line = sd->cap_buffer[index] + y * sd->cap_width * 3 / 2;
+        for (uint32_t x = 16; x < sd->cap_width; x += 32) {
+            sum += linear[line[x * 3 / 2 + 1]];
+            count++;
+        }
+    }
+    s_imx662_luma = sum / count;
+}
+
+static void example_skip_frame(image_sd_card_t *sd)
+{
+    struct v4l2_buffer buf = {
+        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        .memory = V4L2_MEMORY_MMAP,
+    };
+
+    ESP_ERROR_CHECK(ioctl(sd->cap_fd, VIDIOC_DQBUF, &buf));
+    example_measure_frame(sd, buf.index);
+    ESP_ERROR_CHECK(ioctl(sd->cap_fd, VIDIOC_QBUF, &buf));
+}
+
+/* Does the work of an AE: tries exposures until the brightness of the frames is right. */
+static esp_err_t imx662_meter(image_sd_card_t *sd)
+{
+    const uint32_t max_total = IMX662_FRAME_LINES * IMX662_MAX_GAIN;
+    uint32_t total = s_imx662_exposure * s_imx662_gain;
+    int frames = 0;
+
+    for (int i = 0; i < IMX662_AE_MAX_STEPS; i++) {
+        ESP_RETURN_ON_ERROR(sensor_set_exposure(total, 1), TAG, "failed to set exposure");
+        for (int j = 0; j < sd->cap_buffer_count + STILL_SKIP_FRAME_COUNT; j++, frames++) {
+            example_skip_frame(sd);
+        }
+        if ((s_imx662_luma >= IMX662_AE_LUMA_MIN && s_imx662_luma <= IMX662_AE_LUMA_MAX) ||
+                (s_imx662_luma < IMX662_AE_LUMA_MIN && total >= max_total)) {
+            break;
+        }
+        /* At most 8x per step: the brightness of a clipped or black picture says little. */
+        const uint32_t luma = MIN(MAX(s_imx662_luma, AE_TARGET_LUMA / 8), AE_TARGET_LUMA * 8);
+        total = MIN(MAX(total * AE_TARGET_LUMA / luma, GAIN_1X), max_total);
+    }
+    for (; frames < AWB_MIN_FRAME_COUNT; frames++) {
+        example_skip_frame(sd);
+    }
+    ESP_LOGI(TAG, "exposure: %" PRIu32 " ms, gain: %" PRIu32 "/16, brightness: %" PRIu32,
+             s_imx662_exposure * 1000 / (IMX662_FRAME_LINES * s_frame_rate), s_imx662_gain, s_imx662_luma);
+    return ESP_OK;
+}
+
+/* Follows the light while recording, in steps that are too small to see. Call it for every frame. */
+static void imx662_follow_light(void)
+{
+    static bool correcting;
+    static float total;
+    const float max_total = IMX662_FRAME_LINES * IMX662_MAX_GAIN;
+    const float ratio = (float)AE_TARGET_LUMA / MAX(s_imx662_luma, 1);
+    const float error = MAX(ratio, 1 / ratio);
+
+    if (!correcting) {
+        if (error < VIDEO_AE_START_RATIO) {
+            return;
+        }
+        correcting = true;
+        total = s_imx662_exposure * s_imx662_gain;
+    } else if (error < VIDEO_AE_STOP_RATIO) {
+        correcting = false;
+        return;
+    }
+    const float new_total = MIN(MAX(total * powf(MIN(MAX(ratio, 0.1f), 10.0f), VIDEO_AE_SPEED), GAIN_1X), max_total);
+    if (new_total != total) {
+        total = new_total;
+        sensor_set_exposure(total, 1);
+    }
+}
+
+/* Meters at the normal frame rate, then switches to a longer manual exposure of the same brightness. */
+static esp_err_t example_expose_still(image_sd_card_t *sd)
+{
+    uint32_t exposure = 0, gain = 0, luma = 0, last_total = 0;
+    int stable_frames = 0;
+
+    for (int i = 0; i < AE_MAX_FRAME_COUNT && (i < AWB_MIN_FRAME_COUNT || stable_frames < AE_STABLE_FRAME_COUNT); i++) {
+        example_skip_frame(sd);
+        ESP_RETURN_ON_ERROR(ov5647_get_exposure(&exposure, &gain, &luma), TAG, "failed to read auto exposure");
+        const uint32_t total = exposure * gain;
+        const uint32_t diff = total > last_total ? total - last_total : last_total - total;
+        stable_frames = diff <= total / 32 ? stable_frames + 1 : 0;
+        last_total = total;
+    }
+
+    uint32_t total = exposure * gain;
+    if (luma < AE_TARGET_LUMA && gain >= sensor_max_gain()) {
+        /* The AE ran out of range before reaching its target: make up for the rest. */
+        total = total * AE_TARGET_LUMA / MAX(luma, 1);
+    }
+    ESP_RETURN_ON_ERROR(sensor_set_exposure(total, STILL_FRAME_STRETCH), TAG, "failed to set still exposure");
+    /* Drop the frames that were started with the old settings. */
+    for (int i = 0; i < sd->cap_buffer_count + STILL_SKIP_FRAME_COUNT; i++) {
+        example_skip_frame(sd);
+    }
+    return ESP_OK;
+}
+
+/* Prepares the camera for pictures in a format that the encoder understands. */
+static esp_err_t example_capture_config(image_sd_card_t *sd)
 {
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     struct v4l2_buffer buf;
@@ -459,27 +781,23 @@ static esp_err_t example_video_start(image_sd_card_t *sd)
     width = init_format.fmt.pix.width;
     height = init_format.fmt.pix.height;
 
+    ESP_LOGI(TAG, "video: %" PRIu32 "x%" PRIu32 ", %" PRIu32 " fps", width, height, s_frame_rate);
+
     if (sd->format == V4L2_PIX_FMT_JPEG) {
-        int fmt_index = 0;
         const uint32_t jpeg_input_formats[] = {
+            V4L2_PIX_FMT_UYVY,      /* 8 bits per channel; RGB565 adds visible color noise */
             V4L2_PIX_FMT_RGB565,
-            V4L2_PIX_FMT_UYVY,
             V4L2_PIX_FMT_RGB24,
             V4L2_PIX_FMT_GREY
         };
         int jpeg_input_formats_num = sizeof(jpeg_input_formats) / sizeof(jpeg_input_formats[0]);
 
-        while (!capture_fmt) {
+        for (int i = 0; i < jpeg_input_formats_num && !capture_fmt; i++) {
             struct v4l2_fmtdesc fmtdesc = {
-                .index = fmt_index++,
                 .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
             };
 
-            if (ioctl(sd->cap_fd, VIDIOC_ENUM_FMT, &fmtdesc) != 0) {
-                break;
-            }
-
-            for (int i = 0; i < jpeg_input_formats_num; i++) {
+            for (; ioctl(sd->cap_fd, VIDIOC_ENUM_FMT, &fmtdesc) == 0; fmtdesc.index++) {
                 if (jpeg_input_formats[i] == fmtdesc.pixelformat) {
                     capture_fmt = jpeg_input_formats[i];
                     break;
@@ -503,15 +821,21 @@ static esp_err_t example_video_start(image_sd_card_t *sd)
     format.fmt.pix.width = width;
     format.fmt.pix.height = height;
     format.fmt.pix.pixelformat = capture_fmt;
+    if (sd->format == V4L2_PIX_FMT_H264) {
+        /* What players expect of HD video */
+        format.fmt.pix.quantization = V4L2_QUANTIZATION_LIM_RANGE;
+        format.fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_709;
+    }
     ESP_ERROR_CHECK(ioctl(sd->cap_fd, VIDIOC_S_FMT, &format));
 
+    sd->cap_buffer_count = sd->format == V4L2_PIX_FMT_H264 ? RECORDING_BUFFER_COUNT : VIDEO_BUFFER_COUNT;
     memset(&req, 0, sizeof(req));
-    req.count  = VIDEO_BUFFER_COUNT;
+    req.count  = sd->cap_buffer_count;
     req.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     req.memory = V4L2_MEMORY_MMAP;
     ESP_ERROR_CHECK(ioctl(sd->cap_fd, VIDIOC_REQBUFS, &req));
 
-    for (int i = 0; i < VIDEO_BUFFER_COUNT; i++) {
+    for (int i = 0; i < sd->cap_buffer_count; i++) {
         memset(&buf, 0, sizeof(buf));
         buf.type        = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory      = V4L2_MEMORY_MMAP;
@@ -524,6 +848,50 @@ static esp_err_t example_video_start(image_sd_card_t *sd)
 
         ESP_ERROR_CHECK(ioctl(sd->cap_fd, VIDIOC_QBUF, &buf));
     }
+
+    sd->cap_width = width;
+    sd->cap_height = height;
+    sd->cap_format = capture_fmt;
+    return ESP_OK;
+}
+
+/* Turns on auto exposure and drops the old pictures.
+ *
+ * The camera itself is started once and never stopped: restarting it now and then leaves the ISP stuck, with
+ * either no more pictures or an endless "fifo overflow" interrupt that ends in a watchdog reset. */
+static esp_err_t example_capture_start(image_sd_card_t *sd)
+{
+    if (!sd->capturing) {
+        const int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+
+        ESP_RETURN_ON_ERROR(example_capture_config(sd), TAG, "failed to configure the camera");
+        ESP_ERROR_CHECK(ioctl(sd->cap_fd, VIDIOC_STREAMON, &type));
+        sd->capturing = true;
+    }
+
+    if (sensor_start_metering() != ESP_OK) {
+        ESP_LOGW(TAG, "Exposure not adjusted, the picture may be dark");
+    }
+
+    /* The queue still holds pictures from the last use. */
+    for (int i = 0; i < sd->cap_buffer_count + SKIP_STARTUP_FRAME_COUNT; i++) {
+        example_skip_frame(sd);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t example_video_start(image_sd_card_t *sd)
+{
+    int type;
+    struct v4l2_buffer buf;
+    struct v4l2_format format;
+    struct v4l2_requestbuffers req;
+
+    ESP_RETURN_ON_ERROR(example_capture_start(sd), TAG, "failed to start the camera");
+
+    const uint32_t width = sd->cap_width;
+    const uint32_t height = sd->cap_height;
+    const uint32_t capture_fmt = sd->cap_format;
 
     /* Configure codec output stream */
 
@@ -572,16 +940,8 @@ static esp_err_t example_video_start(image_sd_card_t *sd)
     type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
     ESP_ERROR_CHECK(ioctl(sd->m2m_fd, VIDIOC_STREAMON, &type));
 
-    type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    ESP_ERROR_CHECK(ioctl(sd->cap_fd, VIDIOC_STREAMON, &type));
-
-    /* Skip the first few frames of the image to get a stable image. */
-    for (int i = 0; i < SKIP_STARTUP_FRAME_COUNT; i++) {
-        memset(&buf, 0, sizeof(buf));
-        buf.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = V4L2_MEMORY_MMAP;
-        ESP_ERROR_CHECK(ioctl(sd->cap_fd, VIDIOC_DQBUF, &buf));
-        ESP_ERROR_CHECK(ioctl(sd->cap_fd, VIDIOC_QBUF, &buf));
+    if ((camera_records_video() ? imx662_meter(sd) : example_expose_still(sd)) != ESP_OK) {
+        ESP_LOGW(TAG, "Exposure not adjusted, the picture may be dark");
     }
 
     /* Init sd encoder frame buffer's basic info. */
@@ -598,8 +958,7 @@ static void example_video_stop(image_sd_card_t *sd)
 
     ESP_LOGD(TAG, "Video stop");
 
-    type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    ioctl(sd->cap_fd, VIDIOC_STREAMOFF, &type);
+    sensor_start_metering();
 
     type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
     ioctl(sd->m2m_fd, VIDIOC_STREAMOFF, &type);
@@ -643,6 +1002,8 @@ static sd_card_fb_t *example_video_fb_get(image_sd_card_t *sd)
     cap_buf.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     cap_buf.memory = V4L2_MEMORY_MMAP;
     ESP_ERROR_CHECK(ioctl(sd->cap_fd, VIDIOC_DQBUF, &cap_buf));
+    us = esp_timer_get_time();
+    example_measure_frame(sd, cap_buf.index);
 
     memset(&m2m_out_buf, 0, sizeof(m2m_out_buf));
     m2m_out_buf.index  = 0;
@@ -663,7 +1024,6 @@ static sd_card_fb_t *example_video_fb_get(image_sd_card_t *sd)
     Here, only one m2m buffer is used, so the address of the m2m buffer is directly referenced.*/
     sd->sd_fb.buf = sd->m2m_cap_buffer;
     sd->sd_fb.buf_bytesused = m2m_cap_buf.bytesused;
-    us = esp_timer_get_time();
     sd->sd_fb.timestamp.tv_sec = us / 1000000UL;;
     sd->sd_fb.timestamp.tv_usec = us % 1000000UL;
 
@@ -682,88 +1042,196 @@ static void example_video_fb_return(image_sd_card_t *sd)
     ESP_ERROR_CHECK(ioctl(sd->m2m_fd, VIDIOC_QBUF, &m2m_cap_buf));
 }
 
-static esp_err_t store_image_to_sd_card(image_sd_card_t *sd)
+/* Follows the light during a series. Returns true if the exposure has changed. */
+static bool example_adjust_exposure(void)
 {
-    char file_name_str[128] = {0};
-    sd_card_fb_t *image_fb = NULL;
-    FILE *f = NULL;
-    struct stat st;
+    uint32_t exposure, gain, luma;
+
+    if (ov5647_get_exposure(&exposure, &gain, &luma) != ESP_OK || (luma >= SERIES_LUMA_MIN && luma <= SERIES_LUMA_MAX)) {
+        return false;
+    }
+    /* At most 4x per step: the brightness of a clipped or black picture says little. */
+    luma = MIN(MAX(luma, AE_TARGET_LUMA / 4), AE_TARGET_LUMA * 4);
+    const uint32_t old_total = exposure * gain;
+    const uint32_t max_total = (sensor_frame_lines() * STILL_FRAME_STRETCH - 8) * sensor_max_gain();
+    const uint32_t total = MIN(old_total * AE_TARGET_LUMA / luma, max_total);
+    if (total <= old_total + old_total / 32 && total + old_total / 32 >= old_total) {
+        return false;
+    }
+    return sensor_set_exposure(total, STILL_FRAME_STRETCH) == ESP_OK;
+}
+
+static esp_err_t save_picture(image_sd_card_t *sd, const char *path)
+{
+    const sd_card_fb_t *picture = example_video_fb_get(sd);
+    esp_err_t err = ESP_FAIL;
+
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) {
+        ESP_LOGE(TAG, "Failed to open %s: %s", path, strerror(errno));
+    } else {
+        err = example_write_file(f, picture->buf, picture->buf_bytesused);
+        if (fclose(f) != 0) {
+            err = ESP_FAIL;
+        }
+    }
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "File written: %s, %u bytes", path, (unsigned)picture->buf_bytesused);
+    } else {
+        ESP_LOGE(TAG, "%s is incomplete", path);
+    }
+    example_video_fb_return(sd);
+    return err;
+}
+
+/* Takes pictures one after the other, as fast as they can be exposed and saved, until BOOT is pressed again.
+ * Each series goes to its own folder: the root folder of a FAT16 card only has room for about 250 pictures. */
+static esp_err_t store_picture_series(image_sd_card_t *sd)
+{
+    char folder[64];
+    char path[96];
+    uint32_t count = 0;
+    int settling_frames = 0;
+    esp_err_t err = ESP_OK;
 
     if (sd_card_low_on_space()) {
-        ESP_LOGE(TAG, "SD card free space below %" PRIu64 " MB, refusing to start a new recording",
+        ESP_LOGE(TAG, "SD card free space below %" PRIu64 " MB, refusing to start a new series",
                  (uint64_t)(MIN_FREE_SPACE_BYTES / (1024 * 1024)));
         return ESP_ERR_NO_MEM;
     }
 
-    int ret = snprintf(file_name_str, sizeof(file_name_str), "%s/%s%05" PRIu32 ".%s",
-                        MOUNT_POINT, FILE_NAME_PREFIX, sd->next_file_index, EXAMPLE_FILE_EXTENSION);
-    if (ret < 0 || ret >= sizeof(file_name_str)) {
-        ESP_LOGE(TAG, "File path too long or formatting error");
+    snprintf(folder, sizeof(folder), "%s/%s%05" PRIu32, MOUNT_POINT, FILE_NAME_PREFIX, sd->next_file_index);
+    if (mkdir(folder, 0775) != 0) {
+        ESP_LOGE(TAG, "Failed to create %s: %s", folder, strerror(errno));
         return ESP_FAIL;
     }
-
-    ESP_LOGI(TAG, "file name:%s", file_name_str);
-
-    if (stat(file_name_str, &st) == 0) {
-        /* Delete it if it exists */
-        ESP_LOGW(TAG, "Delete original file %s", file_name_str);
-        unlink(file_name_str);
-    }
-
-    ESP_ERROR_CHECK(example_video_start(sd));
-
-#if CONFIG_EXAMPLE_FORMAT_MJPEG
-    f = fopen(file_name_str, "wb");
-    if (f == NULL) {
-        ESP_LOGE(TAG, "Failed to open file for writing");
-        example_video_stop(sd);
-        return ESP_FAIL;
-    }
-    image_fb = example_video_fb_get(sd);
-    example_write_file(f, image_fb->buf, image_fb->buf_bytesused);
-    example_video_fb_return(sd);
-    fclose(f);
-    example_video_stop(sd);
-    play_recording_started_beep();
-#elif CONFIG_EXAMPLE_FORMAT_H264
-    f = fopen(file_name_str, "ab");
-    if (f == NULL) {
-        ESP_LOGE(TAG, "Failed to open file for writing");
-        example_video_stop(sd);
-        return ESP_FAIL;
-    }
-    ESP_LOGI(TAG, "Recording... press BOOT again to stop");
-    play_recording_started_beep();
-    uint32_t frame_count = 0;
-    while (!is_button_pressed()) {
-        if ((frame_count % FREE_SPACE_CHECK_FRAME_INTERVAL) == 0 && sd_card_low_on_space()) {
-            ESP_LOGW(TAG, "SD card almost full, stopping recording automatically");
-            break;
-        }
-        image_fb = example_video_fb_get(sd);
-        example_write_file(f, image_fb->buf, image_fb->buf_bytesused);
-        example_video_fb_return(sd);
-        frame_count++;
-    }
-    /* Debounce and wait for release so this same press doesn't immediately start the next recording. */
-    vTaskDelay(pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS));
-    while (is_button_pressed()) {
-        vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
-    }
-    vTaskDelay(pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS));
-    fclose(f);
-    example_video_stop(sd);
-    play_recording_stopped_beep();
-#endif
-    ESP_LOGI(TAG, "File written");
     sd->next_file_index++;
 
-    return ESP_OK;
+    ESP_LOGI(TAG, "Taking pictures into %s, press BOOT again to stop", folder);
+    play_recording_started_beep();
+    ESP_ERROR_CHECK(example_video_start(sd));
+
+    const int64_t start_us = esp_timer_get_time();
+    do {
+        if (count > 0 && (count % FREE_SPACE_CHECK_FRAME_INTERVAL) == 0 && sd_card_low_on_space()) {
+            ESP_LOGW(TAG, "SD card almost full, stopping the series");
+            break;
+        }
+
+        snprintf(path, sizeof(path), "%s/%05" PRIu32 ".jpg", folder, count + 1);
+        err = save_picture(sd, path);
+        if (err != ESP_OK) {
+            break;
+        }
+        count++;
+
+        /* A new exposure only shows a few pictures later; don't correct it again before that. */
+        if (settling_frames > 0) {
+            settling_frames--;
+        } else if (example_adjust_exposure()) {
+            settling_frames = VIDEO_BUFFER_COUNT + STILL_SKIP_FRAME_COUNT;
+        }
+    } while (!s_button_pressed);
+
+    const uint32_t elapsed_ms = (esp_timer_get_time() - start_us) / 1000;
+    example_video_stop(sd);
+    ESP_LOGI(TAG, "Series finished: %" PRIu32 " pictures in %" PRIu32 " ms", count, elapsed_ms);
+    if (err == ESP_OK) {
+        play_recording_stopped_beep();
+    }
+    /* The press that stops this series must not start the next one. */
+    wait_for_button_release();
+    return err;
+}
+/* Records video until BOOT is pressed again. */
+static esp_err_t record_video(image_sd_card_t *sd)
+{
+    video_writer_t *writer;
+    video_writer_stats_t stats;
+    int64_t start_us = 0;
+    uint32_t next_frame = 0, lost_frames = 0;
+    esp_err_t err;
+
+    play_recording_started_beep();
+    ESP_ERROR_CHECK(example_video_start(sd));
+
+    const video_writer_config_t config = {
+        .mount_point = MOUNT_POINT,
+        .file_prefix = FILE_NAME_PREFIX,
+        .file_index = sd->next_file_index,
+        .width = sd->cap_width,
+        .height = sd->cap_height,
+        .frame_rate = s_frame_rate,
+    };
+    err = video_writer_start(&config, &writer);
+    if (err != ESP_OK) {
+        example_video_stop(sd);
+        wait_for_button_release();
+        return err;
+    }
+
+    ESP_LOGI(TAG, "Recording, press BOOT again to stop");
+    do {
+        const sd_card_fb_t *picture = example_video_fb_get(sd);
+        const int64_t now_us = picture->timestamp.tv_sec * 1000000LL + picture->timestamp.tv_usec;
+        if (next_frame == 0) {
+            start_us = now_us;
+        }
+        /* Frames that were lost while the encoder was busy must not make the video run faster. */
+        const uint32_t frame = MAX(next_frame, ((now_us - start_us) * s_frame_rate + 500000) / 1000000);
+        lost_frames += frame - next_frame;
+        next_frame = frame + 1;
+
+        err = video_writer_put(writer, picture->buf, picture->buf_bytesused, frame);
+        example_video_fb_return(sd);
+        imx662_follow_light();
+    } while (err == ESP_OK && !s_button_pressed);
+
+    example_video_stop(sd);
+    const esp_err_t stop_err = video_writer_stop(writer, next_frame, &stats);
+    err = err != ESP_OK ? err : stop_err;
+    sd->next_file_index += stats.file_count;
+    ESP_LOGI(TAG, "Recording finished: %" PRIu32 " frames in %" PRIu32 " file(s), %" PRIu64 " kB, %" PRIu32 " frames lost, at most %" PRIu32 " kB waited for the card",
+             stats.frame_count, stats.file_count, stats.size / 1024, lost_frames, stats.max_queued / 1024);
+    if (err == ESP_OK) {
+        play_recording_stopped_beep();
+    }
+    /* The press that stops this recording must not start the next one. */
+    wait_for_button_release();
+    return err;
 }
 
-static esp_err_t init_sd_card(image_sd_card_t *sd)
+/* Blocks until an SD card is mounted. The card may be missing at boot or be inserted later, so
+ * this must not abort: that would only put the board into a reboot loop. */
+static void wait_for_sd_card(image_sd_card_t *sd)
 {
-    return example_mount_fatfs_to_mmc(&sd->fatfs);
+    static const char *const noisy_tags[] = {"sdmmc_common", "vfs_fat_sdmmc", "example_storage"};
+    esp_err_t last_err = ESP_OK;
+    esp_err_t err;
+
+    while ((err = example_mount_fatfs_to_mmc(&sd->fatfs)) != ESP_OK) {
+        if (err != last_err) {
+            if (err == ESP_FAIL) {
+                ESP_LOGE(TAG, "SD card found but it has no readable FAT filesystem. Format it as FAT32 (exFAT is not supported)");
+            } else {
+                ESP_LOGE(TAG, "SD card not responding (%s). Is it inserted? Waiting for a card...", esp_err_to_name(err));
+            }
+            last_err = err;
+        }
+        /* The drivers log every failed attempt; the reason has already been reported above. */
+        for (size_t i = 0; i < sizeof(noisy_tags) / sizeof(noisy_tags[0]); i++) {
+            esp_log_level_set(noisy_tags[i], ESP_LOG_NONE);
+        }
+        vTaskDelay(pdMS_TO_TICKS(SD_CARD_RETRY_MS));
+    }
+
+    for (size_t i = 0; i < sizeof(noisy_tags) / sizeof(noisy_tags[0]); i++) {
+        esp_log_level_set(noisy_tags[i], CONFIG_LOG_DEFAULT_LEVEL);
+    }
+    /* A recording is a file, a series of pictures has its own folder. */
+    sd->next_file_index = MAX(find_next_file_index(MOUNT_POINT, FILE_NAME_PREFIX, VIDEO_FILE_SUFFIX),
+                              find_next_file_index(MOUNT_POINT, FILE_NAME_PREFIX, ""));
+    ESP_LOGI(TAG, "SD card mounted");
 }
 
 void app_main(void)
@@ -775,17 +1243,21 @@ void app_main(void)
     init_audio_codec();
     ESP_ERROR_CHECK(init_capture_video(sdc));
     ESP_ERROR_CHECK(init_codec_video(sdc));
-    ESP_ERROR_CHECK(init_sd_card(sdc));
     init_boot_button();
-    sdc->next_file_index = find_next_file_index(MOUNT_POINT, FILE_NAME_PREFIX, EXAMPLE_FILE_EXTENSION);
+    wait_for_sd_card(sdc);
 
     while (1) {
-        ESP_LOGI(TAG, "Press BOOT to start recording");
+        ESP_LOGI(TAG, "Press BOOT to start %s", camera_records_video() ? "recording" : "taking pictures");
         wait_for_button_toggle();
 
-        esp_err_t err = store_image_to_sd_card(sdc);
+        esp_err_t err = camera_records_video() ? record_video(sdc) : store_picture_series(sdc);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "Recording failed: %s", esp_err_to_name(err));
+            if (err != ESP_ERR_NO_MEM) {
+                /* The card was probably removed or replaced: mount it again. */
+                example_unmount_fatfs_in_mmc(sdc->fatfs);
+                wait_for_sd_card(sdc);
+            }
         }
     }
 }

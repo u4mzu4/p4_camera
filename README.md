@@ -23,7 +23,7 @@ __WARNING:__ This example can potentially delete all data from your SD card (whe
 
 ### Software Required
 
-* `VLC media player` APP for PC to preview H.264 stream.
+* Any player that opens MP4 files.
 
 ### Configure the Project
 
@@ -51,25 +51,21 @@ Component config  --->
                 (X) RGB565 640x480 6fps, DVP 8bit 20M input
 ```
 
-#### JPEG Configuration
+#### Pictures and Video
 
-```
-Example Configuration  --->
-	Example Video Configuration  --->
-		Image Encoding Format  --->
-			(X) MJPEG
-```
+The camera decides what the BOOT button does. The first press starts, the next one stops.
 
-#### H.264 Configuration
+| Camera | BOOT | On the SD card |
+| ------ | ---- | -------------- |
+| OV5647 | takes pictures one after the other, as fast as they can be exposed and saved | `rec_00001/00001.jpg`, `00002.jpg`, ... |
+| IMX662 | records video, 1920x1080 at 25 fps | `rec_00001.mp4` |
 
-```
-Example Configuration  --->
-	Example Video Configuration  --->
-		Image Encoding Format  --->
-			(X) H264
-```
+* The hardware encoder needs about 36 ms for a 1920x1080 frame while the camera is running, so 30 fps is out of reach.
+* A recording is a single file, unless it gets longer than half of the card or than about 4 GB. Then it goes on in a new file.
+* When the card is full, recording goes on and the oldest `rec_*.mp4` is deleted. Pictures and other files are never deleted.
+* The index of a video is written when the recording is stopped. Without it, for example after a power failure, the file doesn't play.
 
-***Please note that the OV2640 doesn't support H.264 format, it only supports the JPEG format***.
+JPEG quality and H.264 bitrate are in `Example Configuration  --->  Encoding Configuration`.
 
 Note: For custom development boards, please update the `I2C pins` configuration in the `Example Configuration` menu. For `SD/MMC pins` and other configurations, please refer to the [document](../common_components/example_video_common/README.md).
 
@@ -191,7 +187,6 @@ I (5003) main_task: Returned from app_main()
 ```
 </details>
 
-Open VLC media player APP and then open the `*.bin` file in the player to view the video stream.
 
 ## Troubleshooting
 
