@@ -1,7 +1,3 @@
 dependencies:
-  esp_video: {}
-  espressif/esp_tinyusb:
-    rules:
-    - if: target in [esp32p4, esp32s3, esp32s31]
-    version: ~2.2.*
+  espressif/esp_video: "~2.3.0"
   espressif/esp_codec_dev: "~1.6"

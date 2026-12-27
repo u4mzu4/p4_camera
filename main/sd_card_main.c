@@ -30,7 +30,10 @@
 #include "esp_vfs_fat.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
-#include "example_video_common.h"
+#include "linux/videodev2.h"
+#include "esp_video_device.h"
+#include "esp_video_ioctl.h"
+#include "board.h"
 #include "imx662.h"
 #include "video_writer.h"
 
@@ -45,7 +48,7 @@
 #define VIDEO_ENCODER_BUFFER_COUNT 1
 #define SKIP_STARTUP_FRAME_COUNT   2
 #define EXAMPLE_MAX_CHAR_SIZE      64
-#define MOUNT_POINT                CONFIG_EXAMPLE_SDMMC_MOUNT_POINT
+#define MOUNT_POINT                BOARD_SD_MOUNT_POINT
 #define FILE_NAME_PREFIX           "rec_"
 
 /* BOOT button on the ESP32-P4 (P4 uses a different strapping pin than classic ESP32/S2/S3/C3). */
@@ -137,7 +140,6 @@ typedef struct image_sd_card {
 
     sd_card_fb_t sd_fb;
 
-    example_storage_handle_t fatfs;
     uint32_t next_file_index;
 } image_sd_card_t;
 
@@ -202,7 +204,7 @@ static esp_err_t init_capture_video(image_sd_card_t *sd)
     int fd;
     struct v4l2_capability capability;
 
-    fd = open(EXAMPLE_CAM_DEV_PATH, O_RDONLY);
+    fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDONLY);
     assert(fd >= 0);
 
     ESP_ERROR_CHECK(ioctl(fd, VIDIOC_QUERYCAP, &capability));
@@ -365,7 +367,7 @@ static bool sd_card_low_on_space(void)
     return free_bytes < MIN_FREE_SPACE_BYTES;
 }
 
-/* ES8311 codec sits on the same I2C bus as the camera, so this must run after example_video_init(). */
+/* ES8311 codec sits on the same I2C bus as the camera, so this must run after board_camera_init(). */
 static void init_audio_codec(void)
 {
     i2s_chan_handle_t tx_handle;
@@ -392,9 +394,9 @@ static void init_audio_codec(void)
     const audio_codec_data_if_t *data_if = audio_codec_new_i2s_data(&i2s_cfg);
 
     audio_codec_i2c_cfg_t i2c_cfg = {
-        .port = EXAMPLE_MIPI_CSI_SCCB_I2C_PORT,
+        .port = BOARD_I2C_PORT,
         .addr = ES8311_CODEC_DEFAULT_ADDR,
-        .bus_handle = example_video_get_i2c_bus_handle(),
+        .bus_handle = board_get_i2c_bus(),
     };
     const audio_codec_ctrl_if_t *ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
 
@@ -547,7 +549,7 @@ static esp_err_t ov5647_start_auto_exposure(void)
             .device_address = OV5647_I2C_ADDR,
             .scl_speed_hz = OV5647_I2C_FREQ_HZ,
         };
-        ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(example_video_get_i2c_bus_handle(), &dev_cfg, &s_ov5647_dev),
+        ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(board_get_i2c_bus(), &dev_cfg, &s_ov5647_dev),
                             TAG, "failed to add OV5647 I2C device");
     }
 
@@ -1205,11 +1207,11 @@ static esp_err_t record_video(image_sd_card_t *sd)
  * this must not abort: that would only put the board into a reboot loop. */
 static void wait_for_sd_card(image_sd_card_t *sd)
 {
-    static const char *const noisy_tags[] = {"sdmmc_common", "vfs_fat_sdmmc", "example_storage"};
+    static const char *const noisy_tags[] = {"sdmmc_common", "vfs_fat_sdmmc", BOARD_SD_LOG_TAG};
     esp_err_t last_err = ESP_OK;
     esp_err_t err;
 
-    while ((err = example_mount_fatfs_to_mmc(&sd->fatfs)) != ESP_OK) {
+    while ((err = board_sd_mount()) != ESP_OK) {
         if (err != last_err) {
             if (err == ESP_FAIL) {
                 ESP_LOGE(TAG, "SD card found but it has no readable FAT filesystem. Format it as FAT32 (exFAT is not supported)");
@@ -1239,7 +1241,7 @@ void app_main(void)
     image_sd_card_t *sdc = calloc(1, sizeof(image_sd_card_t));
     assert(sdc);
 
-    ESP_ERROR_CHECK(example_video_init());
+    ESP_ERROR_CHECK(board_camera_init());
     init_audio_codec();
     ESP_ERROR_CHECK(init_capture_video(sdc));
     ESP_ERROR_CHECK(init_codec_video(sdc));
@@ -1255,7 +1257,7 @@ void app_main(void)
             ESP_LOGE(TAG, "Recording failed: %s", esp_err_to_name(err));
             if (err != ESP_ERR_NO_MEM) {
                 /* The card was probably removed or replaced: mount it again. */
-                example_unmount_fatfs_in_mmc(sdc->fatfs);
+                board_sd_unmount();
                 wait_for_sd_card(sdc);
             }
         }

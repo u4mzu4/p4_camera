@@ -46,13 +46,11 @@ The numbering goes on from the files that are already on the card.
 
 ## Building
 
-Built with ESP-IDF v6.0.2. The `sdkconfig` in the repository is ready for the board:
+Built with ESP-IDF v6.0.2. The settings in the repository are ready for the board, so no `set-target` or `menuconfig` is needed. The first build downloads the libraries listed in `dependencies.lock`.
 
 ```
 idf.py -p PORT flash monitor
 ```
-
-Don't run `idf.py set-target`: it replaces `sdkconfig`, including the chip revision setting.
 
 JPEG quality and the H.264 bitrate are in `idf.py menuconfig` under `Example Configuration > Encoding Configuration`. The colour and noise settings of the cameras are in `main/tuning`.
 
@@ -72,4 +70,4 @@ JPEG quality and the H.264 bitrate are in `idf.py menuconfig` under `Example Con
 
 ## Origin
 
-Based on the `sd_card` image storage example of Espressif's [esp_video](https://github.com/espressif/esp-video-components) component. Some files for other boards are left over from it and aren't used here.
+Started from the `sd_card` image storage example of Espressif's [esp_video](https://github.com/espressif/esp-video-components) component.
