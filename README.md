@@ -1,223 +1,75 @@
-| Supported Targets | ESP32-P4 | ESP32-S3 |
-| ----------------- | -------- | -------- |
+# ESP32-P4-Pico camera
 
-# Image storage on the SD card example
-
-This sample demonstrates how to store camera images to an SD card, then export the data from the SD card to the computer and preview the images.
-
-The FatFS file system formatted SD card can be connected to the host through SPI interface or SDMMC interface.This example uses SDMMC peripheral to communicate with SD card. 
-
-(More information about SD card drivers can be found [here](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/storage/sdmmc.html).)
-
-__WARNING:__ This example can potentially delete all data from your SD card (when formatting is enabled). Back up your data first before proceeding.
-
-## How to use example
-
-### Hardware Required
-
-* A development board with MIPI-CSI or DVP interface.
-* A camera sensor that is already supported by the [esp_cam_sensor](https://github.com/espressif/esp-video-components/tree/master/esp_cam_sensor) component.
-
-* A USB Type-C cable for power supply and programming.
-* A USB SD card reader.
-
-### Software Required
-
-* Any player that opens MP4 files.
-
-### Configure the Project
-
-Please refer to the example video initialization configuration [document](../common_components/example_video_common/README.md) for more details about the board-level configuration, including the camera sensor interface, camera GPIO pins, clock frequency, SD/MMC card GPIO pins, and so on.
-
-Select and configure camera sensor based on development kit:
-
-#### MIPI-CSI Development Kit
-
-```  
-Component config  --->
-    Espressif Camera Sensors Configurations  --->
-        [*] SC2336  ---->
-            Default format select for MIPI (RAW8 1280x720 30fps, MIPI 2lane 24M input)  --->
-                (X) RAW8 1280x720 30fps, MIPI 2lane 24M input
-```
-
-#### DVP Development Kit
-
-```
-Component config  --->
-    Espressif Camera Sensors Configurations  --->
-        [*] OV2640  --->
-            Default format select (RGB565 640x480 6fps, DVP 8bit 20M input)  --->
-                (X) RGB565 640x480 6fps, DVP 8bit 20M input
-```
-
-#### Pictures and Video
-
-The camera decides what the BOOT button does. The first press starts, the next one stops.
+Firmware for the Waveshare [ESP32-P4-Pico](https://www.waveshare.com/esp32-p4-pico.htm) with a MIPI-CSI camera. The BOOT button starts and stops recording to a microSD card. The camera decides what is recorded:
 
 | Camera | BOOT | On the SD card |
 | ------ | ---- | -------------- |
-| OV5647 | takes pictures one after the other, as fast as they can be exposed and saved | `rec_00001/00001.jpg`, `00002.jpg`, ... |
-| IMX662 | records video, 1920x1080 at 25 fps | `rec_00001.mp4` |
+| OV5647 | takes 1920x1080 pictures one after the other, as fast as they can be exposed and saved | `rec_00001/00001.jpg`, `00002.jpg`, ... |
+| IMX662 | records 1920x1080 video at 25 fps, without sound | `rec_00001.mp4` |
 
-* The hardware encoder needs about 36 ms for a 1920x1080 frame while the camera is running, so 30 fps is out of reach.
-* A recording is a single file, unless it gets longer than half of the card or than about 4 GB. Then it goes on in a new file.
-* When the card is full, recording goes on and the oldest `rec_*.mp4` is deleted. Pictures and other files are never deleted.
+## Hardware
+
+* **Waveshare ESP32-P4-Pico** with an ESP32-P4 revision **v1.x** (developed on v1.3). The project isn't configured for v3.x chips and hasn't been tested on them.
+* **Camera** on the board's CSI connector, one of these; it is recognised when the board starts:
+  * OV5647, for example the Raspberry Pi Camera (B)
+  * Sony IMX662 with a 24 MHz crystal on the module (used here: SinoSeen SNS21852). Its driver is in `components/imx662`.
+* **microSD card**, formatted as FAT32. exFAT, which most cards above 32 GB come with, isn't supported.
+* Speaker on the board's speaker connector (optional): one beep when recording starts, two when it stops.
+
+The pins are fixed by the board and already set:
+
+| Function | GPIO |
+| -------- | ---- |
+| BOOT button | 35 |
+| microSD (SDMMC, 4-bit) | CLK 43, CMD 44, D0-D3 39-42 |
+| Camera and audio codec control (I2C) | SCL 8, SDA 7 |
+| Audio codec (I2S) | MCLK 13, BCLK 12, WS 10, DOUT 9 |
+| Speaker amplifier enable | 53 |
+
+## Using it
+
+1. Insert the card and power the board. If there is no card yet, the firmware waits for one.
+2. Press BOOT to start, and press it again to stop.
+3. Wait for the double beep, or for `Recording finished` / `Series finished` on the serial monitor, before removing the card.
+
+The numbering goes on from the files that are already on the card.
+
+**Pictures:** the series stops by itself when less than 10 MB is free. Pictures are never deleted.
+
+**Video:**
+
+* A recording is a single file, unless it gets longer than half of the space available for video or than about 4 GB. Then it goes on in a new file.
+* When the card is full, recording goes on and the oldest `rec_*.mp4` is deleted.
 * The index of a video is written when the recording is stopped. Without it, for example after a power failure, the file doesn't play.
+* At 10 Mbit/s a minute takes up to about 75 MB.
+* The hardware encoder needs about 36 ms for a frame while the camera is running, so 30 fps is out of reach on this chip.
 
-JPEG quality and H.264 bitrate are in `Example Configuration  --->  Encoding Configuration`.
+## Building
 
-Note: For custom development boards, please update the `I2C pins` configuration in the `Example Configuration` menu. For `SD/MMC pins` and other configurations, please refer to the [document](../common_components/example_video_common/README.md).
-
-#### Enable ISP Pipeline
-
-For sensors that output data in RAW format, the ISP controller needs to be enabled to improve image quality.
+Built with ESP-IDF v6.0.2. The `sdkconfig` in the repository is ready for the board:
 
 ```
-Component config  --->
-	Espressif Video Configuration  --->
-		Enable ISP based Video Device  --->
-			[*] Enable ISP Pipeline Controller
-```
-
-### Build and Flash
-
-Build the project and flash it to the board, then run monitor tool to view serial output:
-
-```
-idf.py set-target esp32p4
-
 idf.py -p PORT flash monitor
 ```
 
-(To exit the serial monitor, type ``Ctrl-]``.)
+Don't run `idf.py set-target`: it replaces `sdkconfig`, including the chip revision setting.
 
-See the [ESP-IDF Getting Started Guide](https://docs.espressif.com/projects/esp-idf/en/latest/esp32p4/get-started/index.html) for full steps to configure and use ESP-IDF to build projects.
-
-## Example Output
-
-Running this example, you will see the following log output on the serial monitor:
-
-#### JPEG
-<details><summary>Example log output:</summary>
-
-```
-...
-I (1538) main_task: Calling app_main()
-I (1538) sc2336: Detected Camera sensor PID=0xcb3a
-I (1608) example: version: 0.8.0
-I (1608) example: driver:  MIPI-CSI
-I (1618) example: card:    MIPI-CSI
-I (1618) example: bus:     esp32p4:MIPI-CSI
-I (1618) example: capabilities:
-I (1618) example:       VIDEO_CAPTURE
-I (1618) example:       STREAMING
-I (1628) example: device capabilities:
-I (1628) example:       VIDEO_CAPTURE
-I (1628) example:       STREAMING
-I (1638) example: version: 0.8.0
-I (1638) example: driver:  JPEG
-I (1638) example: card:    JPEG
-I (1638) example: bus:     esp32p4:JPEG
-I (1648) example: capabilities:
-I (1648) example:       STREAMING
-I (1648) example: device capabilities:
-I (1658) example:       STREAMING
-I (1658) example: Initializing SD card
-I (1658) example: Using SDMMC peripheral
-I (1668) example: Mounting filesystem
-I (1668) gpio: GPIO[43]| InputEn: 0| OutputEn: 0| OpenDrain: 0| Pullup: 1| Pulldown: 0| Intr:0 
-I (1678) gpio: GPIO[44]| InputEn: 0| OutputEn: 0| OpenDrain: 0| Pullup: 1| Pulldown: 0| Intr:0 
-I (1688) gpio: GPIO[39]| InputEn: 0| OutputEn: 0| OpenDrain: 0| Pullup: 1| Pulldown: 0| Intr:0 
-I (1858) example: Filesystem mounted
-Name: SC16G
-Type: SDHC
-Speed: 20.00 MHz (limit: 20.00 MHz)
-Size: 15193MB
-CSD: ver=2, sector_size=512, capacity=31116288 read_bl_len=9
-SSR: bus_width=1
-I (1948) example: file name:/sdcard/0_466596.jpg
-I (2048) example: File written
-...
-```
-</details>
-
-#### H.264
-<details><summary>Example log output:</summary>
-
-```
-...
-I (1533) main_task: Calling app_main()
-I (1533) sc2336: Detected Camera sensor PID=0xcb3a
-I (1603) example: version: 0.8.0
-I (1603) example: driver:  MIPI-CSI
-I (1603) example: card:    MIPI-CSI
-I (1613) example: bus:     esp32p4:MIPI-CSI
-I (1613) example: capabilities:
-I (1613) example:       VIDEO_CAPTURE
-I (1613) example:       STREAMING
-I (1623) example: device capabilities:
-I (1623) example:       VIDEO_CAPTURE
-I (1623) example:       STREAMING
-I (1623) example: version: 0.8.0
-I (1633) example: driver:  H.264
-I (1633) example: card:    H.264
-I (1633) example: bus:     esp32p4:H.264
-I (1643) example: capabilities:
-I (1643) example:       STREAMING
-I (1643) example: device capabilities:
-I (1653) example:       STREAMING
-I (1653) example: Initializing SD card
-I (1653) example: Using SDMMC peripheral
-I (1663) example: Mounting filesystem
-I (1663) gpio: GPIO[43]| InputEn: 0| OutputEn: 0| OpenDrain: 0| Pullup: 1| Pulldown: 0| Intr:0 
-I (1673) gpio: GPIO[44]| InputEn: 0| OutputEn: 0| OpenDrain: 0| Pullup: 1| Pulldown: 0| Intr:0 
-I (1683) gpio: GPIO[39]| InputEn: 0| OutputEn: 0| OpenDrain: 0| Pullup: 1| Pulldown: 0| Intr:0 
-I (1863) example: Filesystem mounted
-Name: SC16G
-Type: SDHC
-Speed: 20.00 MHz (limit: 20.00 MHz)
-Size: 15193MB
-CSD: ver=2, sector_size=512, capacity=31116288 read_bl_len=9
-SSR: bus_width=1
-I (1973) example: file name:/sdcard/0_496174_h264.bin
-I (5003) example: File written
-I (5003) main_task: Returned from app_main()
-...
-```
-</details>
-
+JPEG quality and the H.264 bitrate are in `idf.py menuconfig` under `Example Configuration > Encoding Configuration`. The colour and noise settings of the cameras are in `main/tuning`.
 
 ## Troubleshooting
 
-* If the console log shows as follows, it means your SOC chip version is v0.0, and it is not supported by default configuration, please configure the right version by menuconfig:
+| Message or symptom | Reason |
+| ------------------ | ------ |
+| `SD card not responding ... Waiting for a card` | There is no card, or it has no contact. |
+| `SD card found but it has no readable FAT filesystem` | Format the card as FAT32. |
+| `requires chip revision in range ...` when flashing | The board has a different chip revision. Don't use `--force`. |
+| Videos don't play and contain only zeros | The card loses data, which is typical of cards with a fake capacity. Try another card. |
 
-    ```txt
-    A fatal error occurred: bootloader/bootloader.bin requires chip revision in range [v0.1 - v0.99] (this chip is revision v0.0). Use --force to flash anyway
-    ```
+## Not tested yet
 
-    menuconfig:
-    ```
-    Component config  --->
-        Hardware Settings  --->
-            Chip revision  --->
-                Minimum Supported ESP32-P4 Revision (Rev v0.1)  --->
-                    (X) Rev v0.0
-    ```
+* Long recordings on a reliable card
+* The OV5647 since the IMX662 was added
 
-- if the console log shows as follows, It means that the number of files allowed in the current virtual file system is too small. Please update the maximum number of files supported by the virtual file system by menuconfig:
+## Origin
 
-  ```
-  E (1535) esp_video: Failed to register video VFS dev name=video0
-  E (1545) esp_video_init: failed to create MIPI-CSI video device
-  ```
-
-  menuconfig:
-
-  ```
-  Component config  --->
-  	Virtual file system  --->
-  		(20)     Maximum Number of Virtual Filesystems
-  ```
-
-  
+Based on the `sd_card` image storage example of Espressif's [esp_video](https://github.com/espressif/esp-video-components) component. Some files for other boards are left over from it and aren't used here.
