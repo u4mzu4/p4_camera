@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 #include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -42,6 +43,7 @@ struct video_writer {
     RingbufHandle_t queue;
     SemaphoreHandle_t done;
     volatile bool failed;
+    atomic_uint queued;             /* bytes that wait for the card */
     uint64_t max_file_size;
     video_writer_stats_t stats;
 
@@ -209,6 +211,9 @@ static void writer_task(void *arg)
             w->failed = true;
         }
         vRingbufferReturnItem(w->queue, item);
+        if (!last) {
+            atomic_fetch_sub(&w->queued, item_size);
+        }
     }
     xSemaphoreGive(w->done);
     vTaskDelete(NULL);
@@ -299,9 +304,9 @@ esp_err_t video_writer_put(video_writer_t *w, const uint8_t *data, size_t size, 
     item->key = (*nal & 0x1f) == 5;
     item->last = false;
     memcpy(item->nal, nal, end - nal);
+    const uint32_t queued = atomic_fetch_add(&w->queued, item_size) + item_size;
     xRingbufferSendComplete(w->queue, item);
 
-    const uint32_t queued = QUEUE_SIZE - xRingbufferGetCurFreeSize(w->queue);
     w->stats.max_queued = MAX(w->stats.max_queued, queued);
     return ESP_OK;
 }

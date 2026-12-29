@@ -732,6 +732,51 @@ static void imx662_follow_light(void)
     }
 }
 
+typedef struct {
+    TaskHandle_t task;
+    SemaphoreHandle_t done;
+    volatile bool stop;
+} light_follower_t;
+
+/* Writing the exposure to the sensor takes 5 ms. The encoder leaves less than that of a frame's 40 ms, so the
+ * recording can't wait for it. */
+static void light_follower_task(void *arg)
+{
+    light_follower_t *follower = arg;
+
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (follower->stop) {
+            break;
+        }
+        imx662_follow_light();
+    }
+    xSemaphoreGive(follower->done);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t start_light_follower(light_follower_t *follower)
+{
+    follower->stop = false;
+    follower->done = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(follower->done, ESP_ERR_NO_MEM, TAG, "no memory");
+    if (xTaskCreatePinnedToCore(light_follower_task, "light", 4096, follower, 5, &follower->task, 1) != pdPASS) {
+        vSemaphoreDelete(follower->done);
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+static void stop_light_follower(light_follower_t *follower)
+{
+    follower->stop = true;
+    xTaskNotifyGive(follower->task);
+    xSemaphoreTake(follower->done, portMAX_DELAY);
+    /* The task may still hold the semaphore's lock for a moment. */
+    vTaskDelay(1);
+    vSemaphoreDelete(follower->done);
+}
+
 /* Meters at the normal frame rate, then switches to a longer manual exposure of the same brightness. */
 static esp_err_t example_expose_still(image_sd_card_t *sd)
 {
@@ -1150,6 +1195,7 @@ static esp_err_t record_video(image_sd_card_t *sd)
 {
     video_writer_t *writer;
     video_writer_stats_t stats;
+    light_follower_t follower;
     int64_t start_us = 0;
     uint32_t next_frame = 0, lost_frames = 0;
     esp_err_t err;
@@ -1172,6 +1218,8 @@ static esp_err_t record_video(image_sd_card_t *sd)
         return err;
     }
 
+    ESP_ERROR_CHECK(start_light_follower(&follower));
+
     ESP_LOGI(TAG, "Recording, press BOOT again to stop");
     do {
         const sd_card_fb_t *picture = example_video_fb_get(sd);
@@ -1186,8 +1234,10 @@ static esp_err_t record_video(image_sd_card_t *sd)
 
         err = video_writer_put(writer, picture->buf, picture->buf_bytesused, frame);
         example_video_fb_return(sd);
-        imx662_follow_light();
+        xTaskNotifyGive(follower.task);
     } while (err == ESP_OK && !s_button_pressed);
+
+    stop_light_follower(&follower);
 
     example_video_stop(sd);
     const esp_err_t stop_err = video_writer_stop(writer, next_frame, &stats);
